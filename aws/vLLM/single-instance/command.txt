@@ -1,0 +1,118 @@
+STATE_BUCKET="YOUR_AWS_TERRAFORM_STATE_BUCKET"
+BACKUP_BUCKET="YOUR_AWS_BACKUP_BUCKET"
+AWS_KEY_NAME="YOUR_EC2_KEY_PAIR_NAME"
+MY_IP="$(curl -s ifconfig.me)/32"
+
+One-Time Setup: Run terraform apply inside base-infra/ once. 
+It builds your networking, security groups, and S3 bucket, and you never touch it again.
+
+terraform init -backend-config="bucket=${STATE_BUCKET}"
+
+terraform validate
+
+terraform plan \
+  -var="my_ip=$MY_IP" \
+  -var="backup_bucket_name=${BACKUP_BUCKET}"
+
+terraform apply \
+  -var="my_ip=$MY_IP" \
+  -var="backup_bucket_name=${BACKUP_BUCKET}" \
+  -auto-approve
+
+terraform destroy \
+  -var="my_ip=$MY_IP" \
+  -var="backup_bucket_name=${BACKUP_BUCKET}" \
+  -auto-approve
+
+Daily Development (Spin Up): Navigate to compute/ and run:
+terraform init -backend-config="bucket=${STATE_BUCKET}"
+
+terraform validate
+
+terraform plan -var="state_bucket_name=${STATE_BUCKET}" -var="key_name=${AWS_KEY_NAME}" -var="az=ap-south-1b"
+
+terraform apply -var="state_bucket_name=${STATE_BUCKET}" -var="key_name=${AWS_KEY_NAME}" -var="az=ap-south-1b" -auto-approve
+
+terraform destroy -var="state_bucket_name=${STATE_BUCKET}" -var="key_name=${AWS_KEY_NAME}" -var="az=ap-south-1b" -auto-approve
+
+Step-by-Step Verification Instructions
+Once your instance is running, SSH into the machine and execute the following checks to ensure every component initialized correctly:
+
+1. Verify Startup Script Completion
+Confirm cloud-init finished executing user_data with zero errors:
+
+Bash
+sudo tail -n 15 /var/log/cloud-init-output.log
+Expected Output: Ends with Startup script execution complete. and Cloud-init v. ... finished.
+
+2. Verify EBS Mounts & Docker Bind-Mounts
+Confirm the 150 GB EBS volume is mounted at /mnt/disks/workspace and that Docker/containerd are writing to it rather than the root volume:
+
+Bash
+df -h / /mnt/disks/workspace /var/lib/docker /var/lib/containerd
+Expected Output:
+
+/ shows /dev/root (100G) with ~80G+ free.
+
+/mnt/disks/workspace, /var/lib/docker, and /var/lib/containerd all map to the 147G NVMe EBS volume (/dev/nvme1n1 or /dev/nvme2n1).
+
+3. Verify GPU & VRAM Allocation
+Check that the NVIDIA A10G is recognized and vLLM has allocated ~85% of the 24 GB VRAM (~19.5–20.5 GiB):
+
+Bash
+nvidia-smi
+Expected Output:
+
+GPU: NVIDIA A10G
+
+Memory-Usage: ~19800MiB / 23028MiB
+
+Processes: One active VLLM::EngineCore python process.
+
+4. Verify Running Containers
+Confirm both vllm and open-webui are healthy and running:
+
+Bash
+sudo docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Image}}"
+Expected Output: Both vllm and open-webui show status Up ....
+
+5. Test the vLLM OpenAI API & Chat Completion
+Check the registered model ID:
+
+Bash
+curl -s http://127.0.0.1:8000/v1/models | jq -r '.data[0].id'
+Expected Output: Qwen/Qwen2.5-Coder-14B-Instruct-AWQ
+
+Run a quick inference test:
+
+Bash
+curl -s http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Qwen/Qwen2.5-Coder-14B-Instruct-AWQ",
+    "messages": [{"role": "user", "content": "Write a one-line Python list comprehension for even squares up to 10."}],
+    "max_tokens": 64
+  }' | jq -r '.choices[0].message.content'
+Expected Output: [x**2 for x in range(11) if x % 2 == 0]
+
+6. Verify Open-WebUI, S3 Backup Timer & Auto-Shutdown
+Web Portal: Open http://<PUBLIC_IP>:8080 in your browser, select Qwen/Qwen2.5-Coder-14B-Instruct-AWQ, and send a prompt to confirm streaming works without HTTP 400 tool-choice errors.
+
+S3 Backup Timer:
+
+Bash
+systemctl list-timers llm-backup.timer
+Expected Output: Shows llm-backup.timer active and scheduled to run every 30 minutes.
+
+4-Hour Cost-Protection Shutdown:
+
+Bash
+cat /run/systemd/shutdown/scheduled
+Expected Output: Displays the scheduled shutdown timestamp (+240 minutes from boot).
+
+7. Verify SQLite3 and Backup Script
+Test the manual execution of your backup script to ensure permissions, SQLite database locking, and S3 communication work properly:
+
+Bash
+sudo /usr/local/bin/backup_workspace.sh
+Expected Result: Executes without error and uploads files to your designated S3 bucket.

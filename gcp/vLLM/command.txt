@@ -1,0 +1,82 @@
+# ==============================================================================
+# GCP vLLM (g2-standard-8 NVIDIA L4 24GB) — Quick Command Reference
+# ==============================================================================
+PROJECT_ID="YOUR_GCP_PROJECT_ID"
+BACKUP_BUCKET="YOUR_GCP_BACKUP_BUCKET"
+STATE_BUCKET="YOUR_GCP_TERRAFORM_STATE_BUCKET"
+GCP_SSH_USERNAME="<GCP_SSH_USERNAME>"
+SSH_PUBLIC_KEY_PATH="~/.ssh/id_rsa.pub"
+MY_IP="$(curl -s ifconfig.me)/32"
+
+### 1. One-Time Base Infrastructure Setup (run from base-infra/)
+cd base-infra
+terraform init -backend-config="bucket=${STATE_BUCKET}"
+terraform validate
+
+terraform plan \
+  -var="project_id=${PROJECT_ID}" \
+  -var="bucket_name=${BACKUP_BUCKET}" \
+  -var="my_ip=${MY_IP}"
+
+terraform apply \
+  -var="project_id=${PROJECT_ID}" \
+  -var="bucket_name=${BACKUP_BUCKET}" \
+  -var="my_ip=${MY_IP}" \
+  -auto-approve
+cd ..
+
+### 2. Daily Compute Spin-Up (run from compute-prebaked-image/ or compute-install-nvidia/)
+cd compute-prebaked-image
+terraform init -backend-config="bucket=${STATE_BUCKET}"
+terraform validate
+
+terraform plan \
+  -var="zone=asia-south1-c" \
+  -var="project_id=${PROJECT_ID}" \
+  -var="state_bucket_name=${STATE_BUCKET}" \
+  -var="ssh_username=${GCP_SSH_USERNAME}" \
+  -var="ssh_public_key_path=${SSH_PUBLIC_KEY_PATH}"
+
+terraform apply \
+  -var="zone=asia-south1-c" \
+  -var="project_id=${PROJECT_ID}" \
+  -var="state_bucket_name=${STATE_BUCKET}" \
+  -var="ssh_username=${GCP_SSH_USERNAME}" \
+  -var="ssh_public_key_path=${SSH_PUBLIC_KEY_PATH}" \
+  -auto-approve
+
+terraform destroy \
+  -var="zone=asia-south1-c" \
+  -var="project_id=${PROJECT_ID}" \
+  -var="state_bucket_name=${STATE_BUCKET}" \
+  -var="ssh_username=${GCP_SSH_USERNAME}" \
+  -var="ssh_public_key_path=${SSH_PUBLIC_KEY_PATH}" \
+  -auto-approve
+cd ..
+
+### 3. Verification (SSH into the GCE GPU Instance)
+# 0. Verify the startup script
+Once your instance is running, SSH into the machine and execute the following checks to ensure every component initialized correctly:
+sudo journalctl -u google-startup-scripts.service
+
+Rerun the startup script again 
+sudo google_metadata_script_runner startup
+
+# 1. Verify Persistent Disk Mount & Docker Bind-Mounts:
+df -h / /mnt/disks/workspace /var/lib/docker /var/lib/containerd
+
+# 2. Verify NVIDIA L4 GPU & vLLM VRAM Allocation:
+nvidia-smi
+
+# 3. Verify vLLM OpenAI API & Registered Models:
+curl -s http://127.0.0.1:8000/v1/models | jq -r '.data[].id'
+
+# 4. Verify Open-WebUI & vLLM Containers:
+sudo docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Image}}"
+
+# 5. Test Manual GCS Backup Script:
+sudo /usr/local/bin/backup_workspace.sh "${BACKUP_BUCKET}"
+
+# 6. Verify Backup Timer & Auto-Shutdown Schedule:
+systemctl list-timers | grep llm-backup
+shutdown --show

@@ -1,0 +1,10 @@
+# Local SSH private/public keys and AWS key-pair files
+**/id_rsa
+**/id_rsa.pub
+**/*.pem
+
+# Terraform local state and working directories
+**/.terraform/
+**/terraform.tfstate
+**/terraform.tfstate.*
+**/.teardown_checkpoint

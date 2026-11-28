@@ -1,0 +1,106 @@
+# ==============================================================================
+# AWS vLLM Multi-Instance (2x g5.xlarge + ALB) — Quick Command Reference
+# ==============================================================================
+STATE_BUCKET="YOUR_AWS_TERRAFORM_STATE_BUCKET"
+BACKUP_BUCKET="YOUR_AWS_BACKUP_BUCKET"
+AWS_KEY_NAME="YOUR_EC2_KEY_PAIR_NAME"
+SSH_KEY_PATH="<PATH_TO_EC2_PRIVATE_KEY>"
+MY_IP="$(curl -s ifconfig.me)/32"
+
+### 1. One-Time Base Infrastructure Setup (run from base-infra/)
+cd base-infra
+terraform init -backend-config="bucket=${STATE_BUCKET}"
+terraform validate
+
+terraform plan \
+  -var="my_ip=${MY_IP}" \
+  -var="backup_bucket_name=${BACKUP_BUCKET}"
+
+terraform apply \
+  -var="my_ip=${MY_IP}" \
+  -var="backup_bucket_name=${BACKUP_BUCKET}" \
+  -auto-approve
+
+terraform destroy \
+  -var="my_ip=${MY_IP}" \
+  -var="backup_bucket_name=${BACKUP_BUCKET}" \
+  -auto-approve
+  
+cd ..
+
+### 2A. Daily Spin-Up — Standard Multi-Node vLLM (run from compute-vLLM/)
+cd compute-vLLM
+
+terraform init -backend-config="bucket=${STATE_BUCKET}"
+
+terraform validate
+
+terraform plan \
+  -var="state_bucket_name=${STATE_BUCKET}" \
+  -var="key_name=${AWS_KEY_NAME}"
+
+terraform apply \
+  -var="state_bucket_name=${STATE_BUCKET}" \
+  -var="key_name=${AWS_KEY_NAME}" \
+  -auto-approve
+
+terraform destroy \
+  -var="state_bucket_name=${STATE_BUCKET}" \
+  -var="key_name=${AWS_KEY_NAME}" \
+  -auto-approve
+
+cd ..
+
+### 2B. Daily Spin-Up — Multi-Node vLLM + Dynamic LoRA (run from compute-vLLM-LoRA/)
+cd compute-vLLM-LoRA
+
+terraform init -backend-config="bucket=${STATE_BUCKET}"
+
+terraform validate
+
+terraform plan \
+  -var="state_bucket_name=${STATE_BUCKET}" \
+  -var="key_name=${AWS_KEY_NAME}"
+
+terraform apply \
+  -var="state_bucket_name=${STATE_BUCKET}" \
+  -var="key_name=${AWS_KEY_NAME}" \
+  -auto-approve
+
+terraform destroy \
+  -var="state_bucket_name=${STATE_BUCKET}" \
+  -var="key_name=${AWS_KEY_NAME}" \
+  -auto-approve
+
+cd ..
+
+### 3. Verification (SSH into Node 1 / Node 2)
+# 0. Verify Startup Script Completion
+Confirm cloud-init finished executing user_data with zero errors:
+
+Bash
+sudo tail -n 15 /var/log/cloud-init-output.log
+Expected Output: Ends with Startup script execution complete. and Cloud-init v. ... finished.
+
+# 1. Verify EBS NVMe Mount & Docker Bind-Mounts:
+df -h / /mnt/disks/workspace /var/lib/docker /var/lib/containerd
+
+# 2. Verify GPU VRAM Allocation & vLLM Container:
+nvidia-smi
+sudo docker ps --format "table {{.Names}}\t{{.Status}}\t{{.Image}}"
+
+# 3. Verify vLLM OpenAI API & Registered Models / LoRAs:
+curl -s http://127.0.0.1:8000/v1/models | jq -r '.data[].id'
+
+# 4. Test Node-Scoped S3 Backup Script:
+sudo /usr/local/bin/backup_workspace.sh "${BACKUP_BUCKET}" node-0
+
+# 5. Verify Backup Timer & 4-Hour Auto-Shutdown:
+systemctl list-timers llm-backup.timer
+cat /run/systemd/shutdown/scheduled
+
+### 4. Daily Teardown (run from aws/vLLM/multi-instance/)
+export STATE_BUCKET AWS_KEY_NAME SSH_KEY_PATH
+chmod +x teardown-vLLM.sh teardown-vLLM-LoRA.sh
+./teardown-vLLM.sh       # For compute-vLLM/
+./teardown-vLLM-LoRA.sh  # For compute-vLLM-LoRA/

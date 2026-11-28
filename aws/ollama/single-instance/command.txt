@@ -1,0 +1,97 @@
+STATE_BUCKET="YOUR_AWS_TERRAFORM_STATE_BUCKET"
+BACKUP_BUCKET="YOUR_AWS_BACKUP_BUCKET"
+AWS_KEY_NAME="YOUR_EC2_KEY_PAIR_NAME"
+
+terraform init -backend-config="bucket=${STATE_BUCKET}"
+
+terraform validate
+
+MY_IP="$(curl -s ifconfig.me)/32"
+
+One-Time Setup: Run terraform apply inside base-infra/ once. 
+It builds your networking, security groups, and S3 bucket, and you never touch it again.
+terraform plan \
+  -var="my_ip=$MY_IP" \
+  -var="backup_bucket_name=${BACKUP_BUCKET}"
+
+terraform apply \
+  -var="my_ip=$MY_IP" \
+  -var="backup_bucket_name=${BACKUP_BUCKET}" \
+  -auto-approve
+
+terraform destroy \
+  -var="my_ip=$MY_IP" \
+  -var="backup_bucket_name=${BACKUP_BUCKET}" \
+  -auto-approve
+
+Daily Development (Spin Up): Navigate to compute/ and run:
+terraform init -backend-config="bucket=${STATE_BUCKET}"
+terraform plan -var="state_bucket_name=${STATE_BUCKET}" -var="key_name=${AWS_KEY_NAME}" -var="az=ap-south-1b"
+terraform apply -var="state_bucket_name=${STATE_BUCKET}" -var="key_name=${AWS_KEY_NAME}" -var="az=ap-south-1b" -auto-approve
+terraform destroy -var="state_bucket_name=${STATE_BUCKET}" -var="key_name=${AWS_KEY_NAME}" -var="az=ap-south-1b" -auto-approve
+
+Step-by-Step Verification Instructions
+Once your instance is running, SSH into the machine and execute the following checks to ensure every component initialized correctly:
+
+0. Verfiy the startup script ran successfully
+#One caveat: this script runs during new instance initialization. It will preload both models on each newly created instance, but if you only restart Ollama later, the models will need another request to load.
+
+sudo cat /var/log/cloud-init-output.log
+
+1. Verify Persistent Disk Mount & Storage Paths
+Check that the persistent block storage is correctly attached and mounted to /mnt/disks/workspace:
+
+Bash
+df -h | grep /mnt/disks/workspace
+Expected Result: You should see your disk mounted with total capacity matching your provisioned size, and directories (ollama, open-webui, code) present inside.
+
+2. Verify Ollama Daemon and Downloaded Models
+Confirm that Ollama is running and has successfully pulled both Qwen models onto your persistent volume:
+
+Bash
+ollama list
+Expected Result: A list showing qwen2.5-coder:7b and qwen2.5:7b. Additionally, verify the API endpoint is responding:
+ollama ps
+
+for model in qwen2.5-coder:7b qwen2.5:7b; do
+    echo "Loading $model into GPU memory..."
+    if ! curl --fail --silent --show-error --max-time 900 \
+        http://127.0.0.1:11434/api/generate \
+        -H 'Content-Type: application/json' \
+        -d "{\"model\":\"$model\",\"prompt\":\"Reply with OK\",\"stream\":false,\"keep_alive\":-1,\"options\":{\"num_predict\":1}}" \
+        > /dev/null; then
+        echo "ERROR: Failed to preload $model" >&2
+        exit 1
+    fi
+done
+It will load the models
+
+Bash
+curl -s http://127.0.0.1:11434/api/tags
+3. Verify Open-WebUI Container
+Check that Docker is running and the open-webui container is actively bound to host networking:
+
+Bash
+docker ps --filter "name=open-webui"
+Expected Result: Status should show Up and port mapping should reflect host network integration (0.0.0.0:8080->8080/tcp or running on port 8080).
+
+4. Verify SQLite3 and Backup Script
+Test the manual execution of your backup script to ensure permissions, SQLite database locking, and S3 communication work properly:
+
+Bash
+sudo /usr/local/bin/backup_workspace.sh
+Expected Result: Executes without error and uploads files to your designated S3 bucket.
+
+5. Verify Systemd Timers and Auto-Shutdown
+Confirm that the 15-minute backup timer is registered and active, and check the scheduled shutdown time:
+
+Bash
+systemctl list-timers | grep llm-backup
+cat /run/systemd/shutdown/scheduled
+
+Daily Teardown: Run your teardown.sh script inside compute/. 
+It snapshots your volume, backs up your files, and executes terraform destroy—leaving your VPC, S3 bucket, and 
+security groups completely untouched.
+export STATE_BUCKET AWS_KEY_NAME SSH_KEY_PATH
+chmod +x teardown.sh
+./teardown.sh

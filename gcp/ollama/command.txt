@@ -1,0 +1,111 @@
+PROJECT_ID="YOUR_GCP_PROJECT_ID"
+BACKUP_BUCKET="YOUR_GCP_BACKUP_BUCKET"
+GCP_SSH_USERNAME="<GCP_SSH_USERNAME>"
+MY_IP="$(curl -s ifconfig.me)/32"
+SSH_PUBLIC_KEY_PATH="<GCP_SSH_USERNAME_PUBLIC_KEY>"
+SSH_PRIVATE_KEY_PATH="<GCP_SSH_USERNAME_PRIVATE_KEY>"
+
+### Base infrastructure (run from base-infra/)
+cd base-infra
+
+terraform init
+
+terraform validate
+
+terraform plan \
+  -var="project_id=${PROJECT_ID}" \
+  -var="bucket_name=${BACKUP_BUCKET}" \
+  -var="my_ip=${MY_IP}"
+
+terraform apply \
+  -var="project_id=${PROJECT_ID}" \
+  -var="bucket_name=${BACKUP_BUCKET}" \
+  -var="my_ip=${MY_IP}" \
+  -auto-approve
+
+terraform destroy \
+  -var="project_id=${PROJECT_ID}" \
+  -var="bucket_name=${BACKUP_BUCKET}" \
+  -var="my_ip=${MY_IP}" \
+  -auto-approve
+
+cd ..
+
+### Compute (run from compute/)
+# Day 1 (fresh disk): use_latest_snapshot defaults to false
+# Day 2+ (after first teardown snapshot): add -var="use_latest_snapshot=true"
+cd compute
+
+terraform init
+
+terraform validate
+
+terraform apply \
+  -var="project_id=${PROJECT_ID}" \
+  -var="bucket_name=${BACKUP_BUCKET}" \
+  -var="zone=asia-south1-b" \
+  -var="ssh_username=${GCP_SSH_USERNAME}" \
+  -var="ssh_public_key_path=${SSH_PUBLIC_KEY_PATH}" \
+  -auto-approve
+
+terraform destroy \
+  -var="project_id=${PROJECT_ID}" \
+  -var="bucket_name=${BACKUP_BUCKET}" \
+  -var="zone=asia-south1-c" \
+  -var="ssh_username=${GCP_SSH_USERNAME}" \
+  -var="ssh_public_key_path=${SSH_PUBLIC_KEY_PATH}" \
+  -auto-approve
+  
+cd ..
+
+### Teardown (run from gcp/ollama/)
+export PROJECT_ID BACKUP_BUCKET GCP_SSH_USERNAME
+export BUCKET_NAME="${BACKUP_BUCKET}"
+export SSH_PRIVATE_KEY_PATH="$HOME/.ssh/id_rsa"
+export SSH_PUBLIC_KEY_PATH="$HOME/.ssh/id_rsa.pub"
+chmod +x teardown.sh
+./teardown.sh asia-south1-c
+
+Step-by-Step Verification Instructions
+0. Verify the startup script
+Once your instance is running, SSH into the machine and execute the following checks to ensure every component initialized correctly:
+sudo journalctl -u google-startup-scripts.service
+
+1. Verify Persistent Disk Mount & Storage Paths
+Check that the persistent block storage is correctly attached and mounted to /mnt/disks/workspace:
+
+Bash
+df -h | grep /mnt/disks/workspace
+Expected Result: You should see your disk mounted with total capacity matching your provisioned size, and directories (ollama, open-webui, code) present inside.
+
+2. Verify Ollama Daemon and Downloaded Models
+Confirm that Ollama is running and has successfully pulled both Qwen models onto your persistent volume:
+
+Bash
+ollama list
+Expected Result: A list showing qwen2.5-coder:7b and qwen2.5:7b. Additionally, verify the API endpoint is responding:
+
+Bash
+curl -s http://127.0.0.1:11434/api/tags
+3. Verify Open-WebUI Container
+Check that Docker is running and the open-webui container is actively bound to host networking:
+
+Bash
+docker ps --filter "name=open-webui"
+Expected Result: Status should show Up and port mapping should reflect host network integration (0.0.0.0:8080->8080/tcp or running on port 8080).
+
+4. Verify SQLite3 and Backup Script
+Test the manual execution of your backup script to ensure permissions, SQLite database locking, and GCS communication work properly:
+
+Bash
+sudo /usr/local/bin/backup_workspace.sh
+Expected Result: Executes without error and uploads files to your designated GCS bucket.
+
+5. Verify Systemd Timers and Auto-Shutdown
+Confirm that the 15-minute backup timer is registered and active, and check the scheduled shutdown time:
+
+Bash
+systemctl list-timers | grep llm-backup
+sudo shutdown --show
+# Cancel shutdown
+sudo shutdown -c

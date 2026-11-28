@@ -1,0 +1,75 @@
+# ==============================================================================
+# AWS Ollama Multi-Instance (2x g5.xlarge + ALB) — Quick Command Reference
+# ==============================================================================
+STATE_BUCKET="YOUR_AWS_TERRAFORM_STATE_BUCKET"
+BACKUP_BUCKET="YOUR_AWS_BACKUP_BUCKET"
+AWS_KEY_NAME="YOUR_EC2_KEY_PAIR_NAME"
+SSH_KEY_PATH="<PATH_TO_EC2_PRIVATE_KEY>"
+MY_IP="$(curl -s ifconfig.me)/32"
+
+### 1. One-Time Base Infrastructure Setup (run from base-infra/)
+cd base-infra
+terraform init -backend-config="bucket=${STATE_BUCKET}"
+terraform validate
+
+terraform plan \
+  -var="my_ip=${MY_IP}" \
+  -var="backup_bucket_name=${BACKUP_BUCKET}"
+
+terraform apply \
+  -var="my_ip=${MY_IP}" \
+  -var="backup_bucket_name=${BACKUP_BUCKET}" \
+  -auto-approve
+
+terraform destroy \
+  -var="my_ip=${MY_IP}" \
+  -var="backup_bucket_name=${BACKUP_BUCKET}" \
+  -auto-approve
+
+cd ..
+
+### 2. Daily Multi-Node Spin-Up (run from compute/)
+cd compute
+terraform init -backend-config="bucket=${STATE_BUCKET}"
+terraform validate
+
+terraform plan \
+  -var="state_bucket_name=${STATE_BUCKET}" \
+  -var="key_name=${AWS_KEY_NAME}"
+
+terraform apply \
+  -var="state_bucket_name=${STATE_BUCKET}" \
+  -var="key_name=${AWS_KEY_NAME}" \
+  -auto-approve
+
+terraform destroy \
+  -var="state_bucket_name=${STATE_BUCKET}" \
+  -var="key_name=${AWS_KEY_NAME}" \
+  -auto-approve
+
+cd ..
+
+### 3. Verification (SSH into Node 1 / Node 2)
+# 1. Verify Persistent EBS Mount:
+df -h | grep /mnt/disks/workspace
+
+ls -l /mnt/disks/workspace
+
+# 2. Verify Ollama Daemon & Loaded Models (Node 1: Coder 14B, Node 2: DeepSeek-R1 14B):
+ollama list
+curl -s http://127.0.0.1:11434/api/tags
+
+# 3. Verify Open-WebUI Container (Node 1 only):
+sudo docker ps --filter "name=open-webui"
+
+# 4. Test Node-Scoped S3 Backup Script:
+sudo /usr/local/bin/backup_workspace.sh "${BACKUP_BUCKET}" node-0
+
+# 5. Verify Backup Timer & 4-Hour Auto-Shutdown:
+systemctl list-timers | grep llm-backup
+shutdown --show
+
+### 4. Daily Teardown (run from aws/ollama/multi-instances/)
+export STATE_BUCKET AWS_KEY_NAME SSH_KEY_PATH
+chmod +x teardown.sh
+./teardown.sh
